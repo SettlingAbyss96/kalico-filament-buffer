@@ -9,10 +9,28 @@
 #
 # Design: docs/DESIGN.md - https://github.com/SettlingAbyss96/kalico-filament-buffer
 #
+# Patches on upstream 137e431 (SeeingREDTonight fork, marked "PATCH:"):
+#   save_trim     keep the learned trim across restarts ([save_variables],
+#                 saved by BUFFER_UNSYNC and BUFFER_SET TRIM=)
+#   fault_gcode   gcode template run on a fault instead of PAUSE ({fault} =
+#                 the reason), e.g. a park macro
+#   autoload fix  an inlet empty at startup now counts as empty, so the first
+#                 insert after a restart autoloads
+#   inlet_runout  turn the inlet runout fault on/off (BUFFER_SET RUNOUT=0|1);
+#                 status gains "enabled" and "filament_detected" so macros
+#                 written for a filament_switch_sensor can read the buffer
+#   double tap    two short presses of a button run feed_double_tap_gcode /
+#                 retract_double_tap_gcode instead of moving
+#   Spoolman      {spool_temp} in the double tap macros = the active spool's
+#                 extruder temp via Moonraker; BUFFER_SPOOL shows it
+# Details and reasons: docs/FORK_CHANGES.md
+#
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import importlib
+import json
 import logging
 import math
+import threading
 
 UPDATE_INTERVAL = 0.1  # seconds between extruder position samples
 DIRECTION_WINDOW = 0.3  # seconds of extruder history used for direction
@@ -709,6 +727,9 @@ class BufferMover:
 ######################################################################
 
 
+INLET_SETTLE_TIME = 2.0  # PATCH: s after ready before an empty inlet counts
+
+
 class FilamentBuffer:
     def __init__(self, config):
         self.printer = config.get_printer()
@@ -852,6 +873,37 @@ class FilamentBuffer:
         self.ok_led_name = config.get("ok_led", None)
         self.fault_led_name = config.get("fault_led", None)
         self.printer.load_object(config, "pause_resume")
+        # PATCH: trim persistence, custom fault action, inlet runout toggle
+        self.save_trim = config.getboolean("save_trim", True)
+        self.inlet_runout = config.getboolean("inlet_runout", True)
+        self.fault_gcode = None
+        if config.get("fault_gcode", None):
+            gcode_macro = self.printer.load_object(config, "gcode_macro")
+            self.fault_gcode = gcode_macro.load_template(config, "fault_gcode")
+        # PATCH: double tap a button to run a macro (feed_double_tap_gcode,
+        # retract_double_tap_gcode). Two presses of the same button, each
+        # shorter than double_tap_time and less than that far apart.
+        self.double_tap_time = config.getfloat(
+            "double_tap_time", 0.4, minval=0.1, maxval=2.0
+        )
+        self.double_tap_gcode = {}
+        for key, opt in (("key_feed", "feed_double_tap_gcode"),
+                         ("key_retract", "retract_double_tap_gcode")):
+            if config.get(opt, None):
+                gcode_macro = self.printer.load_object(config, "gcode_macro")
+                self.double_tap_gcode[key] = gcode_macro.load_template(config, opt)
+        # PATCH: Spoolman temperature for the double tap macros. Asks
+        # Moonraker for the active spool and its filament's extruder temp;
+        # templates get {spool_temp} (spool_temp_default when unknown).
+        self.moonraker_url = config.get(
+            "moonraker_url", "http://127.0.0.1:7125"
+        ).rstrip("/")
+        self.spool_temp_default = config.getfloat(
+            "spool_temp_default", 250.0, minval=0.0, maxval=400.0
+        )
+        self.tap_press_time = {}
+        self.tap_last_end = {}
+        self.double_tap_running = False
         # Runtime state
         self.synced = False
         self.applied_mult = 1.0
@@ -881,6 +933,7 @@ class FilamentBuffer:
         self.print_stats = self.pause_resume = None
         self.leds = {}
         self.update_timer = self.reactor.register_timer(self._update)
+        self.inlet_settle_timer = self.reactor.register_timer(self._inlet_settled)  # PATCH
         self.printer.register_event_handler("klippy:connect", self._handle_connect)
         self.printer.register_event_handler("klippy:ready", self._handle_ready)
         for cmd in (
@@ -896,6 +949,7 @@ class FilamentBuffer:
             "BUFFER_TEST_EXTRUDE",
             "BUFFER_TEST_SLACK",
             "BUFFER_TEST_SPEED",
+            "BUFFER_SPOOL",
         ):
             self.gcode.register_command(
                 cmd,
@@ -926,6 +980,18 @@ class FilamentBuffer:
         self._load_saved()
         self._update_leds()
         self.reactor.update_timer(self.update_timer, self.reactor.NOW)
+        # PATCH: Kalico's buttons module only reports inputs that changed from
+        # 0, so an inlet that is empty at startup never sends an "absent"
+        # event and the first insert wasn't treated as one. Once the startup
+        # reports have settled, an inlet still reading empty counts as empty.
+        self.reactor.update_timer(
+            self.inlet_settle_timer, self.reactor.monotonic() + INLET_SETTLE_TIME
+        )
+
+    def _inlet_settled(self, eventtime):
+        if not self.pin_states.get("inlet"):
+            self.inlet_was_empty = True
+        return self.reactor.NEVER
 
     # --- measured distances ----------------------------------------------
     def _load_saved(self):
@@ -944,6 +1010,24 @@ class FilamentBuffer:
             self.tip_mm = float(tip)
         if self.cfg_nozzle_mm is None and saved.get("buffer_nozzle_mm"):
             self.nozzle_mm = float(saved["buffer_nozzle_mm"])
+        # PATCH: restore the learned trim (clamped to trim_limit)
+        trim = saved.get("buffer_trim")
+        if self.save_trim and trim is not None:
+            try:
+                lim = self.ctrl.trim_limit
+                self.ctrl.trim = min(1.0 + lim, max(1.0 - lim, float(trim)))
+            except (TypeError, ValueError):
+                logging.warning("filament_buffer: bad saved buffer_trim %r", trim)
+
+    def _save_trim(self):
+        """PATCH: keep the learned trim across restarts. Command context only."""
+        if not self.save_trim:
+            return
+        if self.printer.lookup_object("save_variables", None) is None:
+            return
+        self.gcode.run_script_from_command(
+            "SAVE_VARIABLE VARIABLE=buffer_trim VALUE=%.5f" % self.ctrl.trim
+        )
 
     def _remember(self, gcmd, what, value):
         """Keep a measured distance for this session, and across restarts
@@ -1123,7 +1207,8 @@ class FilamentBuffer:
                     self.inlet_was_empty = False
                 else:
                     self.inlet_was_empty = True
-                if not state and self.synced and self.mcu is not None:
+                if (not state and self.synced and self.mcu is not None
+                        and self.inlet_runout):  # PATCH: inlet_runout
                     # arm/disarm now rather than waiting for the next tick
                     self.ctrl.set_faults_enabled(
                         self._faults_should_be_enabled(), self._extruder_pos(eventtime)
@@ -1176,6 +1261,13 @@ class FilamentBuffer:
 
     def _pause(self, eventtime, msg):
         try:
+            if self.fault_gcode is not None:
+                # PATCH: custom fault action instead of PAUSE
+                self.gcode.respond_raw("!! buffer: FAULT - %s. Running fault_gcode." % msg)
+                ctx = self.fault_gcode.create_template_context()
+                ctx["fault"] = msg
+                self.gcode.run_script(self.fault_gcode.render(ctx))
+                return
             self.gcode.respond_raw("!! buffer: FAULT - %s. Pausing the print." % msg)
             self.pause_resume.send_pause_command()
             self.reactor.pause(eventtime + 0.5)
@@ -1187,13 +1279,35 @@ class FilamentBuffer:
 
     # --- buttons and autoload (only when not printing) -------------------
     def _button(self, key, state):
+        now = self.reactor.monotonic()
         if not state:
             if self.button_held == key:
                 self.button_held = None
+            # PATCH: double tap - remember the end of a short press
+            start = self.tap_press_time.pop(key, None)
+            if start is not None and now - start <= self.double_tap_time:
+                self.tap_last_end[key] = now
+            else:
+                self.tap_last_end.pop(key, None)
             return
         if self._is_printing():
             self._respond("%s ignored while printing" % key)
             return
+        # PATCH: double tap - a second short press soon after the first runs
+        # the button's macro instead of moving
+        last = self.tap_last_end.pop(key, None)
+        if (key in self.double_tap_gcode and last is not None
+                and now - last <= self.double_tap_time):
+            self.button_held = None
+            if self.loading:
+                self.load_cancel = True
+            if not self.double_tap_running:
+                self.double_tap_running = True
+                self.reactor.register_callback(
+                    lambda et, k=key: self._run_double_tap(k)
+                )
+            return
+        self.tap_press_time[key] = now
         if self.loading:
             self.load_cancel = True
             return
@@ -1225,6 +1339,101 @@ class FilamentBuffer:
             logging.exception("filament_buffer: error in button move")
         finally:
             self.button_loop_running = False
+
+    def _run_double_tap(self, key):
+        # PATCH: double tap macro, run like a console command
+        try:
+            if self._is_printing():
+                return
+            spool = self._spool_info()
+            self._respond("%s double tap, %s" % (key, self._spool_text(spool)))
+            tmpl = self.double_tap_gcode[key]
+            ctx = tmpl.create_template_context()
+            ctx["spool_temp"] = int(round(spool["temp"]))
+            ctx["spool"] = spool
+            self.gcode.run_script(tmpl.render(ctx))
+        except Exception as e:
+            logging.exception("filament_buffer: error in double tap macro")
+            self.gcode.respond_raw("!! buffer: double tap macro failed: %s" % e)
+        finally:
+            self.double_tap_running = False
+
+    # --- PATCH: Spoolman active spool via Moonraker ----------------------
+    def _http_json(self, path, body=None, timeout=2.0):
+        """Blocking JSON request to Moonraker (call from a worker thread)."""
+        from urllib import request
+        data = None
+        headers = {}
+        if body is not None:
+            data = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
+        req = request.Request(self.moonraker_url + path, data=data, headers=headers)
+        with request.urlopen(req, timeout=timeout) as resp:
+            out = json.loads(resp.read().decode())
+        if isinstance(out, dict) and "result" in out:
+            out = out["result"]
+        return out
+
+    def _fetch_spool(self):
+        info = {"id": None, "name": None, "material": None, "temp": None,
+                "error": None}
+        try:
+            sid = self._http_json("/server/spoolman/spool_id").get("spool_id")
+            if sid is None:
+                info["error"] = "no active spool"
+                return info
+            info["id"] = int(sid)
+            res = self._http_json("/server/spoolman/proxy", {
+                "use_v2_response": True,
+                "request_method": "GET",
+                "path": "/v1/spool/%d" % info["id"],
+            })
+            if isinstance(res, dict) and "response" in res:
+                if res.get("error"):
+                    info["error"] = str(res["error"].get("message", res["error"]))
+                    return info
+                res = res["response"]
+            fil = (res or {}).get("filament") or {}
+            info["name"] = fil.get("name")
+            info["material"] = fil.get("material")
+            temp = fil.get("settings_extruder_temp")
+            if temp:
+                info["temp"] = float(temp)
+            else:
+                info["error"] = "spool has no extruder temp set"
+        except Exception as e:
+            info["error"] = "Spoolman lookup failed (%s)" % e
+        return info
+
+    def _spool_info(self, timeout=4.0):
+        """Look up the active spool without blocking the reactor: the HTTP
+        requests run in a thread while this waits with reactor.pause."""
+        box = {}
+        th = threading.Thread(target=lambda: box.update(r=self._fetch_spool()))
+        th.daemon = True
+        th.start()
+        end = self.reactor.monotonic() + timeout
+        while "r" not in box and self.reactor.monotonic() < end:
+            self.reactor.pause(self.reactor.monotonic() + 0.05)
+        info = box.get("r") or {"id": None, "name": None, "material": None,
+                                "temp": None, "error": "Spoolman lookup timed out"}
+        info["from_spool"] = info["temp"] is not None
+        if info["temp"] is None:
+            info["temp"] = self.spool_temp_default
+        return info
+
+    def _spool_text(self, spool):
+        if spool["from_spool"]:
+            what = " ".join(str(x) for x in (spool["material"], spool["name"]) if x)
+            return "spool %d (%s): %.0f C" % (spool["id"], what or "?", spool["temp"])
+        return "%s, using %.0f C" % (spool["error"], spool["temp"])
+
+    cmd_BUFFER_SPOOL_help = (
+        "Show the active Spoolman spool and the temperature the double tap uses"
+    )
+
+    def cmd_BUFFER_SPOOL(self, gcmd):
+        gcmd.respond_info("buffer: " + self._spool_text(self._spool_info()))
 
     def _maybe_autoload(self, eventtime):
         if not self.autoload or self.synced or self.loading:
@@ -1350,6 +1559,7 @@ class FilamentBuffer:
             self._require_empty_queue(gcmd, "BUFFER_UNSYNC")
         self._do_sync(False)
         self._motor_off()
+        self._save_trim()  # PATCH
         gcmd.respond_info("buffer: unsynced")
 
     cmd_BUFFER_MOVE_help = (
@@ -1878,6 +2088,10 @@ class FilamentBuffer:
         trim = gcmd.get_float("TRIM", None, above=0.5, below=1.5)
         if trim is not None:
             c.trim = trim
+            self._save_trim()  # PATCH
+        runout = gcmd.get_int("RUNOUT", None, minval=0, maxval=1)  # PATCH
+        if runout is not None:
+            self.inlet_runout = bool(runout)
         self.report_events = bool(
             gcmd.get_int("REPORT_EVENTS", int(self.report_events), minval=0, maxval=1)
         )
@@ -2254,6 +2468,9 @@ class FilamentBuffer:
             "nozzle_mm": self.nozzle_mm or 0.0,
         }
         status.update(self.pin_states)
+        # PATCH: filament_switch_sensor-style fields
+        status["enabled"] = self.inlet_runout
+        status["filament_detected"] = bool(self.pin_states.get("inlet"))
         return status
 
 

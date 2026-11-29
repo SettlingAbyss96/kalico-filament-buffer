@@ -1,5 +1,12 @@
 # kalico-filament-buffer
 
+> **This is a fork** of [SettlingAbyss96/kalico-filament-buffer](https://github.com/SettlingAbyss96/kalico-filament-buffer)
+> (branch `integration-patches`). It adds a saved trim, a custom fault action, an inlet-runout
+> toggle with switch-sensor status fields, an autoload fix after restarts, double-tap button
+> macros and a Spoolman temperature for them. What changed and why:
+> **[docs/FORK_CHANGES.md](docs/FORK_CHANGES.md)**. Install and update from this fork as shown under
+> [Install](#install).
+
 A [Kalico](https://github.com/KalicoCrew/kalico) plugin that turns a three-position filament buffer
 (built for the **Mellow Fly LLL Buffer Plus**) into a Kalico-controlled feeder synced to the
 extruder. The buffer holds its slider at the middle sensor, so it keeps a steady push on the filament
@@ -172,9 +179,14 @@ few percent of $k = 1$.
 ## Install
 
 ```bash
-cd ~ && git clone https://github.com/SettlingAbyss96/kalico-filament-buffer.git
+cd ~ && git clone -b integration-patches https://github.com/SeeingREDTonight/kalico-filament-buffer.git
 ~/kalico-filament-buffer/install.sh --with-tests
 ```
+(Upstream without the fork's patches: `git clone https://github.com/SettlingAbyss96/kalico-filament-buffer.git`.)
+
+Already running a copied `filament_buffer.py` from your config folder? Point the link at the clone
+instead: `ln -sfn ~/kalico-filament-buffer/filament_buffer.py ~/klipper/klippy/plugins/filament_buffer.py`
+(that is what `install.sh` does), then delete the copy so it can't drift.
 Copy [config/mellow-buffer-plus.cfg](config/mellow-buffer-plus.cfg) into your config (set the
 buffer's serial), `[include]` it plus `buffer-test.cfg`, and restart Klipper.
 
@@ -188,8 +200,8 @@ Updates through Moonraker (add to `moonraker.conf`):
 [update_manager kalico-filament-buffer]
 type: git_repo
 path: ~/kalico-filament-buffer
-origin: https://github.com/SettlingAbyss96/kalico-filament-buffer.git
-primary_branch: main
+origin: https://github.com/SeeingREDTonight/kalico-filament-buffer.git
+primary_branch: integration-patches
 managed_services: klipper
 ```
 
@@ -215,7 +227,9 @@ While printing, only `BUFFER_STATUS`, `BUFFER_STATS`, `BUFFER_SET` tuning, and `
 `printer.filament_buffer` status: `synced`, `zone`, `multiplier`, `trim`, `applied_multiplier`,
 `fault`, `faults_armed`, `base_rotation_distance`, `loading`, `unloading`, `last_load_mm`,
 `path_mm`, `nozzle_mm` (0 until measured), and each input
-(`pos1`, `pos2`, `pos3`, `inlet`, `key_feed`, `key_retract`).
+(`pos1`, `pos2`, `pos3`, `inlet`, `key_feed`, `key_retract`). *Fork:* also `enabled` and
+`filament_detected`, as on a `[filament_switch_sensor]`; `BUFFER_SPOOL` shows the Spoolman
+temperature a double tap would use.
 
 ## Configuration: `[filament_buffer]`
 
@@ -247,6 +261,11 @@ While printing, only `BUFFER_STATUS`, `BUFFER_STATS`, `BUFFER_SET` tuning, and `
 | `unload_fast_mm`, `unload_fast_speed`, `unload_speed`, `unload_ram_mm` | 25, 35 mm/s, 20 mm/s, 3 | the unload retraction: fast out of the hot zone, then steady, after a small push |
 | `unload_test_mm`, `unload_overrun_mm` | 22, 45 | the free test feed, and how far the extruder retracts past the gears-to-nozzle length ([CONTROL.md, section 11](docs/CONTROL.md#11-unloading-running-it-backwards)) |
 | `park_mm`, `eject_margin_mm` | 50, 60 | where an unload leaves the tip, and how far past the path an eject pulls |
+| `save_trim` | True | *fork:* keep the learned trim in `[save_variables]` ([details](docs/FORK_CHANGES.md#1-the-learned-trim-survives-restarts-save_trim-default-on)) |
+| `fault_gcode` | none | *fork:* run this instead of `PAUSE` on a fault, `{fault}` = reason |
+| `inlet_runout` | True | *fork:* an empty inlet faults the print; `BUFFER_SET RUNOUT=0/1` |
+| `feed_double_tap_gcode`, `retract_double_tap_gcode`, `double_tap_time` | none, none, 0.4 s | *fork:* macro for a double tap of that button |
+| `moonraker_url`, `spool_temp_default` | `http://127.0.0.1:7125`, 250 | *fork:* `{spool_temp}` for the double tap from the active Spoolman spool |
 
 Defaults are the values the offline simulation suite validates. A test checks that the config defaults
 can't drift from them.
